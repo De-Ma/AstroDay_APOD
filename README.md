@@ -91,7 +91,7 @@ The shared NASA `DEMO_KEY` is rate-limited and often returns HTTP 429; add your 
 
 ## About
 
-- Product version: `1.5.0`
+- Product version: `1.5.1`
 - Application creation date: `2026-09-30`; the About panel shows the release build date.
 - License: Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). The license does not grant rights to the AstroDay name.
 

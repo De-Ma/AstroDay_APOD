@@ -9,6 +9,36 @@ namespace AstroDay.Tests;
 public sealed class ApodServiceFallbackTests
 {
     [Fact]
+    public async Task DownloadDate_FallsBackToVideoArticleAfterApiTimeout()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var directory = Path.Combine(Path.GetTempPath(), "AstroDayTests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var settings = new AppSettings
+            {
+                ApiKey = "DEMO_KEY",
+                LibraryDirectory = Path.Combine(directory, "library"),
+                SourceOrder = [ApodSources.Api, ApodSources.Article]
+            };
+            var library = new LibraryService(settings.LibraryDirectory, Path.Combine(directory, "settings.json"), settings);
+            var handler = new TimedOutApiVideoHandler();
+            using var client = new HttpClient(handler);
+            var service = new ApodService(library, settings, client);
+
+            var item = await service.DownloadDateAsync(new DateOnly(2026, 12, 9), token);
+
+            Assert.NotNull(item);
+            Assert.False(item.HasImage);
+            Assert.Equal("Gaia Discovers Thousands of Potential Exoplanets", item.Title);
+            Assert.Equal(1, handler.ApiRequests);
+            Assert.Equal(1, handler.ArticleRequests);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
     public async Task DownloadDate_FallsBackToWordPressLookupWhenArticleSearchMisses()
     {
         var token = TestContext.Current.CancellationToken;
@@ -111,6 +141,43 @@ public sealed class ApodServiceFallbackTests
                 };
                 response.Content.Headers.ContentType = new("image/jpeg");
                 return Task.FromResult(response);
+            }
+            return JsonResponse(HttpStatusCode.NotFound, "");
+        }
+
+        private static Task<HttpResponseMessage> JsonResponse(HttpStatusCode statusCode, string content) =>
+            Task.FromResult(new HttpResponseMessage(statusCode)
+            {
+                Content = new StringContent(content, Encoding.UTF8, "application/json")
+            });
+    }
+
+    private sealed class TimedOutApiVideoHandler : HttpMessageHandler
+    {
+        public int ApiRequests { get; private set; }
+        public int ArticleRequests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host.Equals("api.nasa.gov", StringComparison.OrdinalIgnoreCase))
+            {
+                ApiRequests++;
+                throw new TaskCanceledException("The request timed out.");
+            }
+            if (request.RequestUri.Host.Equals("science.nasa.gov", StringComparison.OrdinalIgnoreCase))
+            {
+                ArticleRequests++;
+                const string content = """
+                    <video><source src="https://assets.science.nasa.gov/content/dam/science/cds/apod/apod/2026/december/aurora_variable_planetary_transits_offset_4K.mp4" type="video/mp4"></video>
+                    <p><strong>Explanation:</strong> Today's video depicts 963 twinkling lights.</p>
+                    """;
+                var json = $$"""
+                    [{
+                      "title":{"rendered":"APOD: 2026 December 9 – Gaia Discovers Thousands of Potential Exoplanets"},
+                      "content":{"rendered":{{System.Text.Json.JsonSerializer.Serialize(content)}}}
+                    }]
+                    """;
+                return JsonResponse(HttpStatusCode.OK, json);
             }
             return JsonResponse(HttpStatusCode.NotFound, "");
         }

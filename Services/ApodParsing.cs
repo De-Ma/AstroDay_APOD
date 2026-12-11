@@ -36,7 +36,7 @@ public static class ApodParsing
     // Returns the title after "APOD: {date} – " or null when the article belongs to another date.
     public static string? MatchArticleTitle(string rawTitle, DateOnly date)
     {
-        var match = Regex.Match(rawTitle, $@"^APOD:\s*{Regex.Escape(DateLabel(date))}\s*[\u2013\u2014-]\s*(?<title>.+)$");
+        var match = Regex.Match(rawTitle, $@"^APOD:\s*{Regex.Escape(DateLabel(date))}\s*[\u2013\u2014:-]\s*(?<title>.+)$");
         return match.Success ? match.Groups["title"].Value.Trim() : null;
     }
 

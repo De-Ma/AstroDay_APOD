@@ -315,6 +315,10 @@ public sealed class ApodService
             {
                 response = await _client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             }
+            catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new HttpRequestException($"{stage} timed out.", error);
+            }
             catch (HttpRequestException) when (attempt < MaxAttempts && !cancellationToken.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);

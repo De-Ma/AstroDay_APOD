@@ -26,6 +26,7 @@ public sealed class ApodParsingTests
     [Theory]
     [InlineData("APOD: 2026 October 1 \u2013 Harvest Moon", "Harvest Moon")]
     [InlineData("APOD: 2026 October 1 - Harvest Moon", "Harvest Moon")]
+    [InlineData("APOD: 2026 October 1: Harvest Moon", "Harvest Moon")]
     public void MatchArticleTitle_ReturnsTitleForMatchingDate(string raw, string expected)
     {
         Assert.Equal(expected, ApodParsing.MatchArticleTitle(raw, Oct1));
