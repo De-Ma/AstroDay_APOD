@@ -26,7 +26,7 @@ public sealed class ApodService
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("AstroDay/1.0");
         return client;
     }
@@ -54,49 +54,119 @@ public sealed class ApodService
             // Image entries created before integrity metadata was added are refreshed once.
         }
 
+        var sources = _settings.SourceOrder.Where(ApodSources.All.Contains).Distinct().ToArray();
+        if (sources.Length == 0)
+            throw new InvalidOperationException("No image source is enabled. Enable at least one source in Settings.");
+
+        using var raceCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var pending = sources.Select(source => FindSourceAsync(source, date, forceRefresh, raceCancellation.Token)).ToList();
         var errors = new List<string>();
-        foreach (var source in _settings.SourceOrder.Distinct())
+        var stagedPaths = new List<string>();
+        ApodItem? textOnly = null;
+        SourceCandidate? olderCandidate = null;
+        try
         {
-            try
+            while (pending.Count > 0)
             {
-                var item = source switch
+                var finished = await Task.WhenAny(pending);
+                pending.Remove(finished);
+                var result = await finished;
+                if (result.StagedPath is not null) stagedPaths.Add(result.StagedPath);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (result.Error is not null)
                 {
-                    ApodSources.Api => await DownloadFromApiAsync(date, cancellationToken),
-                    ApodSources.Article => await DownloadFromArticleSearchAsync(date, cancellationToken),
-                    ApodSources.Page => await DownloadFromPageAsync(date, forceRefresh, cancellationToken),
-                    _ => null
-                };
-                if (item is not null) return item;
-                if (source != ApodSources.Page) return null;
+                    errors.Add($"{ApodSources.DisplayName(result.Source)}: {result.Error}");
+                    continue;
+                }
+                if (result.TextOnly is not null)
+                {
+                    textOnly ??= result.TextOnly;
+                    continue;
+                }
+                if (result.Candidate is not { } candidate) continue;
+                if (candidate.Item.Date != dateText)
+                {
+                    olderCandidate ??= candidate;
+                    continue;
+                }
+                try
+                {
+                    await raceCancellation.CancelAsync();
+                    await using var image = File.OpenRead(result.StagedPath!);
+                    var item = await _library.SaveDownloadAsync(candidate.Item, image, cancellationToken);
+                    return item;
+                }
+                catch (InvalidDataException error) when (!cancellationToken.IsCancellationRequested)
+                {
+                    errors.Add($"{ApodSources.DisplayName(result.Source)}: {error.Message}");
+                }
             }
-            catch (NoStillImageException noImage)
+            if (textOnly is not null) return await _library.SaveTextOnlyAsync(textOnly);
+            if (olderCandidate is not null)
             {
-                return await _library.SaveTextOnlyAsync(noImage.Item);
+                if (olderCandidate.Existing is not null) return olderCandidate.Existing;
+                var path = await StageImageAsync(olderCandidate, cancellationToken);
+                stagedPaths.Add(path);
+                await using var image = File.OpenRead(path);
+                return await _library.SaveDownloadAsync(olderCandidate.Item, image, cancellationToken);
             }
-            catch (HttpRequestException error) when (
-                !cancellationToken.IsCancellationRequested &&
-                source == ApodSources.Api &&
-                error.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            if (errors.Count == 0) return null;
+            throw new HttpRequestException("All enabled image sources failed.\n\n" + string.Join("\n\n", errors));
+        }
+        finally
+        {
+            await raceCancellation.CancelAsync();
+            try { await Task.WhenAll(pending); }
+            finally
             {
-                errors.Add($"{ApodSources.DisplayName(source)}: rate limit reached; trying the NASA website instead");
-            }
-            catch (Exception error) when (!cancellationToken.IsCancellationRequested && error is HttpRequestException or JsonException or InvalidDataException)
-            {
-                errors.Add($"{ApodSources.DisplayName(source)}: {error.Message}");
+                stagedPaths.AddRange(pending.Where(task => task.IsCompletedSuccessfully && task.Result.StagedPath is not null)
+                    .Select(task => task.Result.StagedPath!));
+                foreach (var path in stagedPaths)
+                    File.Delete(path);
             }
         }
-
-        if (errors.Count == 0)
-            throw new InvalidOperationException("No image source is enabled. Enable at least one source in Settings.");
-        throw new HttpRequestException("All enabled image sources failed.\n\n" + string.Join("\n\n", errors));
     }
+
+    private async Task<SourceResult> FindSourceAsync(string source, DateOnly date, bool forceRefresh, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var candidate = source switch
+            {
+                ApodSources.Api => await DownloadFromApiAsync(date, cancellationToken),
+                ApodSources.Article => await DownloadFromArticleSearchAsync(date, cancellationToken),
+                ApodSources.Page => await DownloadFromPageAsync(date, forceRefresh, cancellationToken),
+                _ => null
+            };
+            var stagedPath = candidate is not null && candidate.Existing is null &&
+                candidate.Item.Date == date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    ? await StageImageAsync(candidate, cancellationToken)
+                    : null;
+            return new(source, candidate, null, null, stagedPath);
+        }
+        catch (NoStillImageException noImage)
+        {
+            return new(source, null, noImage.Item, null, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new(source, null, null, null, null);
+        }
+        catch (Exception error) when (error is HttpRequestException or JsonException or InvalidDataException or IOException or KeyNotFoundException)
+        {
+            return new(source, null, null, error.Message, null);
+        }
+    }
+
+    private sealed record SourceCandidate(ApodItem Item, IEnumerable<string?> ImageUrls, ApodItem? Existing = null);
+    private sealed record SourceResult(string Source, SourceCandidate? Candidate, ApodItem? TextOnly, string? Error, string? StagedPath);
 
     private sealed class NoStillImageException(ApodItem item) : Exception
     {
         public ApodItem Item { get; } = item;
     }
 
-    private async Task<ApodItem?> DownloadFromApiAsync(DateOnly date, CancellationToken cancellationToken)
+    private async Task<SourceCandidate?> DownloadFromApiAsync(DateOnly date, CancellationToken cancellationToken)
     {
         var dateText = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         var apiKey = Uri.EscapeDataString(string.IsNullOrWhiteSpace(_settings.ApiKey) ? "DEMO_KEY" : _settings.ApiKey.Trim());
@@ -116,15 +186,15 @@ public sealed class ApodService
                 Explanation = metadata.Explanation ?? ""
             });
 
-        return await DownloadAndSaveAsync(new ApodItem
+        return new SourceCandidate(new ApodItem
         {
             Date = metadata.Date,
             Title = metadata.Title ?? "NASA Astronomy Picture of the Day",
             Explanation = metadata.Explanation ?? ""
-        }, [metadata.HdUrl, metadata.Url], cancellationToken);
+        }, [metadata.HdUrl, metadata.Url]);
     }
 
-    private async Task<ApodItem?> DownloadFromPageAsync(DateOnly requestedDate, bool forceRefresh, CancellationToken cancellationToken)
+    private async Task<SourceCandidate?> DownloadFromPageAsync(DateOnly requestedDate, bool forceRefresh, CancellationToken cancellationToken)
     {
         // The page only shows the current day; apod.nasa.gov/apod/apYYMMDD.html now redirects to it.
         if (requestedDate < ApodToday(DateTime.UtcNow))
@@ -142,7 +212,7 @@ public sealed class ApodService
             // NASA may still show yesterday's picture; don't re-download or overwrite a day we already have.
             if (!forceRefresh && actualDate != requestedDate &&
                 await _library.GetByDateAsync(actualDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)) is { } existing)
-                return existing;
+                return new SourceCandidate(existing, [], existing);
 
             var imageUrls = FindApodImageUrls(html, actualDate).ToList();
             string title = "";
@@ -158,12 +228,12 @@ public sealed class ApodService
             if (string.IsNullOrWhiteSpace(title) || title.StartsWith("Image Credit", StringComparison.OrdinalIgnoreCase))
                 title = "NASA Astronomy Picture of the Day";
 
-            return await DownloadAndSaveAsync(new ApodItem
+            return new SourceCandidate(new ApodItem
             {
                 Date = actualDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 Title = title,
                 Explanation = ExtractExplanation(pageText)
-            }, imageUrls, cancellationToken);
+            }, imageUrls);
         }
     }
 
@@ -190,7 +260,7 @@ public sealed class ApodService
         return ApodParsing.ApodArchiveUrl;
     }
 
-    private async Task<ApodItem> DownloadFromArticleSearchAsync(DateOnly date, CancellationToken cancellationToken)
+    private async Task<SourceCandidate> DownloadFromArticleSearchAsync(DateOnly date, CancellationToken cancellationToken)
     {
         var label = ApodParsing.DateLabel(date);
         var searchUrl = ApodParsing.ArticleSearchUrl(date, "title,content");
@@ -205,12 +275,12 @@ public sealed class ApodService
             if (titleMatch is null) continue;
 
             var content = entry.GetProperty("content").GetProperty("rendered").GetString() ?? "";
-            return await SaveArticleAsync(date, titleMatch, content, cancellationToken);
+            return ReadArticle(date, titleMatch, content);
         }
 
         var searchArticle = await FindArticleWithLookupSearchAsync(date, "title,content", cancellationToken);
         if (searchArticle is not null)
-            return await SaveArticleAsync(date, searchArticle.Title, searchArticle.Content, cancellationToken);
+            return ReadArticle(date, searchArticle.Title, searchArticle.Content);
 
         throw new InvalidDataException($"NASA has no APOD article with a still image for {label}.");
     }
@@ -246,11 +316,10 @@ public sealed class ApodService
         return null;
     }
 
-    private async Task<ApodItem> SaveArticleAsync(
+    private static SourceCandidate ReadArticle(
         DateOnly date,
         string title,
-        string content,
-        CancellationToken cancellationToken)
+        string content)
     {
         var document = new HtmlAgilityPack.HtmlDocument();
         document.LoadHtml(content);
@@ -264,18 +333,18 @@ public sealed class ApodService
                 Explanation = ExtractExplanation(text)
             });
 
-        return await DownloadAndSaveAsync(new ApodItem
+        return new SourceCandidate(new ApodItem
         {
             Date = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             Title = title,
             Explanation = ExtractExplanation(text)
-        }, imageUrls, cancellationToken);
+        }, imageUrls);
     }
 
-    private async Task<ApodItem> DownloadAndSaveAsync(ApodItem item, IEnumerable<string?> imageUrls, CancellationToken cancellationToken)
+    private async Task<string> StageImageAsync(SourceCandidate candidate, CancellationToken cancellationToken)
     {
         Exception? lastDownloadError = null;
-        foreach (var imageUrl in imageUrls)
+        foreach (var imageUrl in candidate.ImageUrls)
         {
             if (!Uri.TryCreate(imageUrl, UriKind.Absolute, out var parsedUrl) || parsedUrl.Scheme != Uri.UriSchemeHttps || IsPlaceholderImageUrl(imageUrl))
                 continue;
@@ -290,8 +359,40 @@ public sealed class ApodService
                 if (mediaType is not null && (!mediaType.StartsWith("image/", StringComparison.OrdinalIgnoreCase) || mediaType.Contains("svg", StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidDataException($"NASA image URL returned unexpected content type '{mediaType}'.");
                 await using var imageStream = await imageResponse.Content.ReadAsStreamAsync(cancellationToken);
-                item.ImageUrl = parsedUrl.ToString();
-                return await _library.SaveDownloadAsync(item, imageStream, cancellationToken);
+                var path = Path.GetTempFileName();
+                try
+                {
+                    await using (var output = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 65536, FileOptions.Asynchronous))
+                    {
+                        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        var buffer = new byte[65536];
+                        long total = 0;
+                        while (true)
+                        {
+                            readTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+                            int count;
+                            try { count = await imageStream.ReadAsync(buffer.AsMemory(), readTimeout.Token); }
+                            catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+                            {
+                                throw new HttpRequestException("NASA image download stopped responding.", error);
+                            }
+                            readTimeout.CancelAfter(Timeout.InfiniteTimeSpan);
+                            if (count == 0) break;
+                            total += count;
+                            if (total > 100L * 1024 * 1024)
+                                throw new InvalidDataException("The APOD image exceeds AstroDay's 100 MB download limit.");
+                            await output.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+                        }
+                        if (total == 0) throw new InvalidDataException("NASA returned an empty image.");
+                    }
+                    candidate.Item.ImageUrl = parsedUrl.ToString();
+                    return path;
+                }
+                catch
+                {
+                    File.Delete(path);
+                    throw;
+                }
             }
             catch (HttpRequestException exception) when (!cancellationToken.IsCancellationRequested)
             {

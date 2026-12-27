@@ -60,6 +60,11 @@ public partial class App : Application
             var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AstroDay");
             Directory.CreateDirectory(appData);
             _settings = await SettingsService.LoadAsync(Path.Combine(appData, "settings.json"));
+            if (_settings.CurrentWallpaperPath is not null && _settings.LastWallpaperChangedUtc is null)
+            {
+                _settings.LastWallpaperChangedUtc = DateTime.UtcNow;
+                await SettingsService.SaveAsync(Path.Combine(appData, "settings.json"), _settings);
+            }
             ThemeService.Apply(_settings.ThemeName);
             var configureOnly = e.Args.Contains("--configure-only", StringComparer.OrdinalIgnoreCase);
             var libraryArgument = GetArgumentValue(e.Args, "--library");
@@ -90,8 +95,6 @@ public partial class App : Application
             SetupTrayIcon();
             ScheduleNextCheck();
             UpdateFavoriteRotation();
-            if (_settings.FavoritesOnly)
-                _ = RotateFavoriteAsync();
 
             if (!e.Args.Contains("--background", StringComparer.OrdinalIgnoreCase) || e.Args.Contains("--show", StringComparer.OrdinalIgnoreCase))
                 ShowMainWindow();
@@ -144,7 +147,7 @@ public partial class App : Application
 
         try
         {
-            var result = await _updates.CheckAsync(UpdateService.GetCurrentVersion());
+            var result = await _updates.CheckAsync(UpdateService.GetCurrentVersion(), currentIsPrerelease: UpdateService.IsCurrentPrerelease());
             _settings.LastUpdateCheckUtc = DateTime.UtcNow;
             var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AstroDay");
             await SettingsService.SaveAsync(Path.Combine(appData, "settings.json"), _settings);
@@ -156,7 +159,7 @@ public partial class App : Application
                 {
                     await Dispatcher.InvokeAsync(() => _mainWindow?.SetUpdateStatus("AstroDay is up to date"));
                     if (_mainWindow is null)
-                        _trayIcon?.ShowBalloonTip(5000, "AstroDay is up to date", $"Version {result?.CurrentVersion ?? UpdateService.GetCurrentVersion()} is current.", ToolTipIcon.Info);
+                        _trayIcon?.ShowBalloonTip(5000, "AstroDay is up to date", $"Version {UpdateService.GetDisplayVersion()} is current.", ToolTipIcon.Info);
                 }
                 return result;
             }
@@ -213,13 +216,14 @@ public partial class App : Application
             {
                 var todayText = ApodParsing.ApodToday(DateTime.UtcNow).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
                 var item = await _apod.DownloadLatestStillImageAsync(CancellationToken.None);
-                _todayAvailable = item?.Date == todayText;
+                _todayAvailable = item?.Date == todayText ||
+                    (_library is not null && await _library.GetByDateAsync(todayText) is { HasImage: false });
                 if (!_settings.FavoritesOnly && item is not null)
                     await ApplyAutomaticSourceAsync(item);
                 if (item is null)
                     _trayIcon?.ShowBalloonTip(3500, "AstroDay", "No still image was found in the latest 6 APOD days. The current desktop was kept.", ToolTipIcon.Info);
                 else if (!_todayAvailable)
-                    _trayIcon?.ShowBalloonTip(3500, "AstroDay", $"No still image was available today; applied the image from {item.Date}.", ToolTipIcon.Info);
+                    _trayIcon?.ShowBalloonTip(3500, "AstroDay", $"No still image was available today; the latest available image is from {item.Date}.", ToolTipIcon.Info);
             }
             catch (Exception ex)
             {
@@ -254,14 +258,12 @@ public partial class App : Application
             ? FavoriteSelector.ChooseRandom(items.Where(candidate => candidate.IsImageAvailable).ToArray(), _settings.LastFavoritePath)
             : downloadedToday is { IsImageAvailable: true } ? downloadedToday : items.FirstOrDefault(candidate => candidate.IsImageAvailable);
         if (item is null) return;
-        if (_settings.FavoritesOnly) _settings.LastFavoritePath = item.FilePath;
-
+        var applied = false;
         if (_settings.ApplyWallpaper)
         {
             try
             {
-                WallpaperService.SetDesktopWallpaper(item.FilePath, _settings.WallpaperPlacement);
-                _settings.CurrentWallpaperPath = item.FilePath;
+                applied = WallpaperService.SetAutomatic(item.FilePath, _settings);
             }
             catch (Exception exception)
             {
@@ -270,20 +272,23 @@ public partial class App : Application
         }
         if (_settings.ApplyLockScreen && (!_settings.FavoritesOnly || _settings.CycleFavoritesOnLockScreen))
         {
-            try { await LockScreenService.SetAsync(item.FilePath); }
+            try { await LockScreenService.SetAsync(item.FilePath); applied = true; }
             catch (Exception exception)
             {
                 _trayIcon?.ShowBalloonTip(4000, "Lock screen unavailable", exception.Message, ToolTipIcon.Warning);
             }
         }
-        if (_settings.CurrentWallpaperPath is not null)
+        if (applied)
         {
+            if (_settings.FavoritesOnly) _settings.LastFavoritePath = item.FilePath;
             var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AstroDay");
             await SettingsService.SaveAsync(Path.Combine(appData, "settings.json"), _settings);
         }
     }
 
-    public void UpdateFavoriteRotation()
+    public void UpdateFavoriteRotation() => ScheduleFavoriteRotation(afterAttempt: false);
+
+    private void ScheduleFavoriteRotation(bool afterAttempt)
     {
         _favoriteTimer?.Dispose();
         _favoriteTimer = null;
@@ -291,8 +296,24 @@ public partial class App : Application
             return;
 
         var intervalMinutes = Math.Clamp(_settings.FavoriteCycleIntervalMinutes, 1, 10080);
-        _favoriteTimer = new System.Threading.Timer(async _ => await RotateFavoriteAsync(), null,
-            TimeSpan.FromMinutes(intervalMinutes), TimeSpan.FromMinutes(intervalMinutes));
+        var rotatesLockScreen = _settings.ApplyLockScreen && _settings.CycleFavoritesOnLockScreen;
+        if (_settings.ApplyWallpaper && !rotatesLockScreen)
+            intervalMinutes = Math.Max(intervalMinutes, Math.Clamp(_settings.MinimumWallpaperHours, 1, 8760) * 60);
+        var interval = TimeSpan.FromMinutes(intervalMinutes);
+        var delay = interval;
+        if (_settings.ApplyWallpaper && !rotatesLockScreen && _settings.LastWallpaperChangedUtc is { } changed)
+        {
+            var remaining = changed + interval - DateTime.UtcNow;
+            delay = remaining > TimeSpan.Zero ? remaining : afterAttempt ? interval : TimeSpan.FromSeconds(1);
+        }
+        else if (!afterAttempt && _settings.LastFavoritePath is null)
+            delay = TimeSpan.FromSeconds(1);
+        delay = delay > TimeSpan.FromDays(24) ? TimeSpan.FromDays(24) : delay;
+        _favoriteTimer = new System.Threading.Timer(async _ =>
+        {
+            await RotateFavoriteAsync();
+            ScheduleFavoriteRotation(afterAttempt: true);
+        }, null, delay, Timeout.InfiniteTimeSpan);
     }
 
     private async Task RotateFavoriteAsync()
@@ -304,14 +325,18 @@ public partial class App : Application
             var item = FavoriteSelector.ChooseRandom(items.Where(candidate => candidate.IsImageAvailable).ToArray(), _settings.LastFavoritePath);
             if (item is null) return;
 
+            var applied = false;
             if (_settings.ApplyWallpaper)
             {
-                WallpaperService.SetDesktopWallpaper(item.FilePath, _settings.WallpaperPlacement);
-                _settings.CurrentWallpaperPath = item.FilePath;
+                applied = WallpaperService.SetAutomatic(item.FilePath, _settings);
             }
             if (_settings.ApplyLockScreen && _settings.CycleFavoritesOnLockScreen)
+            {
                 await LockScreenService.SetAsync(item.FilePath);
+                applied = true;
+            }
 
+            if (!applied) return;
             _settings.LastFavoritePath = item.FilePath;
             var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AstroDay");
             await SettingsService.SaveAsync(Path.Combine(appData, "settings.json"), _settings);

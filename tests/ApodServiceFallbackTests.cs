@@ -9,6 +9,67 @@ namespace AstroDay.Tests;
 public sealed class ApodServiceFallbackTests
 {
     [Fact]
+    public async Task DownloadDate_RacesImagesAndCancelsSlowerSourceWithoutOverwritingWinner()
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var directory = Path.Combine(Path.GetTempPath(), "AstroDayTests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var settings = new AppSettings
+            {
+                LibraryDirectory = Path.Combine(directory, "library"),
+                SourceOrder = [ApodSources.Api, ApodSources.Article]
+            };
+            using var library = new LibraryService(settings.LibraryDirectory, Path.Combine(directory, "settings.json"), settings);
+            var handler = new RacingImageHandler();
+            using var client = new HttpClient(handler);
+            var service = new ApodService(library, settings, client);
+
+            var item = await service.DownloadDateAsync(new DateOnly(2026, 10, 31), cancellation.Token)
+                .WaitAsync(TimeSpan.FromSeconds(5), cancellation.Token);
+
+            Assert.NotNull(item);
+            Assert.Equal("Fast article", item.Title);
+            Assert.Equal("fast image", await File.ReadAllTextAsync(item.FilePath, cancellation.Token));
+            Assert.True(handler.SlowImageCanceled);
+            Assert.Single(await library.GetItemsAsync());
+        }
+        finally
+        {
+            cancellation.Cancel();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task DownloadDate_DoesNotSaveEarlyVideoResultBeforeImageSourceFinishes()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var directory = Path.Combine(Path.GetTempPath(), "AstroDayTests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var settings = new AppSettings
+            {
+                LibraryDirectory = Path.Combine(directory, "library"),
+                SourceOrder = [ApodSources.Api, ApodSources.Article]
+            };
+            using var library = new LibraryService(settings.LibraryDirectory, Path.Combine(directory, "settings.json"), settings);
+            using var client = new HttpClient(new VideoFirstHandler());
+            var service = new ApodService(library, settings, client);
+
+            var item = await service.DownloadDateAsync(new DateOnly(2026, 10, 31), token);
+
+            Assert.NotNull(item);
+            Assert.True(item.HasImage);
+            Assert.Equal("Still image", item.Title);
+            Assert.True((await library.GetByDateAsync("2026-10-31"))!.HasImage);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
     public async Task DownloadDate_FallsBackToVideoArticleAfterApiTimeout()
     {
         var token = TestContext.Current.CancellationToken;
@@ -114,6 +175,7 @@ public sealed class ApodServiceFallbackTests
                 ApiRequests++;
                 return JsonResponse(HttpStatusCode.TooManyRequests, """{"error":{"code":"OVER_RATE_LIMIT"}}""");
             }
+
             if (request.RequestUri.Host.Equals("science.nasa.gov", StringComparison.OrdinalIgnoreCase))
             {
                 ArticleRequests++;
@@ -150,6 +212,72 @@ public sealed class ApodServiceFallbackTests
             {
                 Content = new StringContent(content, Encoding.UTF8, "application/json")
             });
+    }
+
+    private sealed class RacingImageHandler : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _slowImageStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool SlowImageCanceled { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "api.nasa.gov")
+                return Json("""{"date":"2026-10-31","title":"Slow API","media_type":"image","url":"https://assets.science.nasa.gov/slow.jpg"}""");
+            if (uri.Host == "science.nasa.gov")
+            {
+                const string content = """<img src="https://assets.science.nasa.gov/content/dam/science/cds/apod/apod/fast.jpg" />""";
+                return Json(System.Text.Json.JsonSerializer.Serialize(new[]
+                {
+                    new { title = new { rendered = "APOD: 2026 October 31 – Fast article" }, content = new { rendered = content } }
+                }));
+            }
+            if (uri.AbsolutePath.EndsWith("slow.jpg", StringComparison.Ordinal))
+            {
+                _slowImageStarted.TrySetResult();
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    SlowImageCanceled = true;
+                    throw;
+                }
+            }
+            await _slowImageStarted.Task.WaitAsync(cancellationToken);
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("fast image") };
+            response.Content.Headers.ContentType = new("image/jpeg");
+            return response;
+        }
+
+        private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
+        {
+            Content = new StringContent(content, Encoding.UTF8, "application/json")
+        };
+    }
+
+    private sealed class VideoFirstHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "api.nasa.gov")
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"date":"2026-10-31","title":"Video","media_type":"video"}""", Encoding.UTF8, "application/json")
+                };
+            await Task.Delay(50, cancellationToken);
+            if (uri.Host == "science.nasa.gov")
+            {
+                const string content = """<img src="https://assets.science.nasa.gov/content/dam/science/cds/apod/apod/fast.jpg" />""";
+                var json = System.Text.Json.JsonSerializer.Serialize(new[]
+                {
+                    new { title = new { rendered = "APOD: 2026 October 31 – Still image" }, content = new { rendered = content } }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            }
+            var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("still image") };
+            response.Content.Headers.ContentType = new("image/jpeg");
+            return response;
+        }
     }
 
     private sealed class TimedOutApiVideoHandler : HttpMessageHandler

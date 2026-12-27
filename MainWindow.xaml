@@ -2,6 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        xmlns:vwp="clr-namespace:WpfToolkit.Controls;assembly=VirtualizingWrapPanel"
         Title="AstroDay" Width="1160" Height="800" MinWidth="960" MinHeight="650"
         WindowStyle="None" ResizeMode="CanResizeWithGrip"
         Background="{DynamicResource CanvasBrush}" Foreground="{DynamicResource TextBrush}"
@@ -55,21 +56,24 @@
     <Style x:Key="Orbit2s" TargetType="Grid">
       <Style.Triggers>
         <Trigger Property="IsVisible" Value="True">
-          <Trigger.EnterActions><BeginStoryboard><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" From="0" To="360" Duration="0:0:2" /></Storyboard></BeginStoryboard></Trigger.EnterActions>
+          <Trigger.EnterActions><BeginStoryboard Name="Orbit2Storyboard"><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" From="0" To="360" Duration="0:0:2" /></Storyboard></BeginStoryboard></Trigger.EnterActions>
+          <Trigger.ExitActions><StopStoryboard BeginStoryboardName="Orbit2Storyboard" /></Trigger.ExitActions>
         </Trigger>
       </Style.Triggers>
     </Style>
     <Style x:Key="Orbit5s" TargetType="Grid">
       <Style.Triggers>
         <Trigger Property="IsVisible" Value="True">
-          <Trigger.EnterActions><BeginStoryboard><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" From="0" To="360" Duration="0:0:5" /></Storyboard></BeginStoryboard></Trigger.EnterActions>
+          <Trigger.EnterActions><BeginStoryboard Name="Orbit5Storyboard"><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" From="0" To="360" Duration="0:0:5" /></Storyboard></BeginStoryboard></Trigger.EnterActions>
+          <Trigger.ExitActions><StopStoryboard BeginStoryboardName="Orbit5Storyboard" /></Trigger.ExitActions>
         </Trigger>
       </Style.Triggers>
     </Style>
     <Style x:Key="Orbit9s" TargetType="Grid">
       <Style.Triggers>
         <Trigger Property="IsVisible" Value="True">
-          <Trigger.EnterActions><BeginStoryboard><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" From="0" To="360" Duration="0:0:9" /></Storyboard></BeginStoryboard></Trigger.EnterActions>
+          <Trigger.EnterActions><BeginStoryboard Name="Orbit9Storyboard"><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" From="0" To="360" Duration="0:0:9" /></Storyboard></BeginStoryboard></Trigger.EnterActions>
+          <Trigger.ExitActions><StopStoryboard BeginStoryboardName="Orbit9Storyboard" /></Trigger.ExitActions>
         </Trigger>
       </Style.Triggers>
     </Style>
@@ -258,9 +262,9 @@
               <TextBlock x:Name="LibraryCountText" Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" Margin="14,0,0,0" />
             </StackPanel>
           </DockPanel>
-          <ListBox x:Name="GalleryList" Grid.Row="1" Background="Transparent" BorderThickness="0" SelectionChanged="GalleryList_SelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.ScrollChanged="GalleryList_ScrollChanged">
+          <ListBox x:Name="GalleryList" Grid.Row="1" Background="Transparent" BorderThickness="0" SelectionChanged="GalleryList_SelectionChanged" ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.CanContentScroll="True" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling" VirtualizingPanel.CacheLength="0" ScrollViewer.ScrollChanged="GalleryList_ScrollChanged">
             <ListBox.ItemsPanel>
-              <ItemsPanelTemplate><WrapPanel Margin="26,26,20,20" /></ItemsPanelTemplate>
+              <ItemsPanelTemplate><vwp:VirtualizingWrapPanel Margin="26,26,20,20" SpacingMode="None" /></ItemsPanelTemplate>
             </ListBox.ItemsPanel>
             <ListBox.ItemContainerStyle>
               <Style TargetType="ListBoxItem">
@@ -332,7 +336,7 @@
                   </Border.Style>
                   <Grid>
                     <Grid.RowDefinitions><RowDefinition Height="128" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-                    <Image Tag="{Binding FilePath}" Loaded="GalleryThumbnail_Loaded" Stretch="UniformToFill" />
+                    <Image Tag="{Binding FilePath, NotifyOnTargetUpdated=True}" Loaded="GalleryThumbnail_Loaded" Unloaded="GalleryThumbnail_Unloaded" TargetUpdated="GalleryThumbnail_TargetUpdated" Stretch="UniformToFill" />
                     <TextBlock Text="No still image&#10;(video)" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource MutedBrush}">
                       <TextBlock.Style>
                         <Style TargetType="TextBlock">
@@ -438,6 +442,10 @@
             <TextBlock Text="Set the desktop wallpaper automatically" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0" />
           </DockPanel>
           <DockPanel Style="{StaticResource SettingsRow}">
+            <TextBox x:Name="MinimumWallpaperHoursTextBox" DockPanel.Dock="Right" Width="64" HorizontalContentAlignment="Center" LostFocus="MinimumWallpaperHours_LostFocus" />
+            <TextBlock Text="Minimum time between automatic wallpaper changes (hours)" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0" />
+          </DockPanel>
+          <DockPanel Style="{StaticResource SettingsRow}">
             <ComboBox x:Name="WallpaperPlacementCombo" DockPanel.Dock="Right" Width="150" SelectionChanged="WallpaperPlacement_Changed">
               <ComboBoxItem Content="Fill screen" Tag="Fill" />
               <ComboBoxItem Content="Fit whole image" Tag="Fit" />
@@ -458,14 +466,14 @@
           <Separator Margin="0,10,0,18" Background="{DynamicResource RaisedBrush}" />
           <TextBlock Style="{StaticResource SettingsHeader}" Text="FAVORITES" Margin="0,0,0,12" />
           <DockPanel Style="{StaticResource SettingsRow}">
-            <TextBox x:Name="FavoriteCycleMinutesTextBox" DockPanel.Dock="Right" Text="60" Width="64" HorizontalContentAlignment="Center" />
+            <TextBox x:Name="FavoriteCycleMinutesTextBox" DockPanel.Dock="Right" Text="60" Width="64" HorizontalContentAlignment="Center" LostFocus="FavoriteCycleMinutes_LostFocus" />
             <TextBlock Text="Rotate favorites every (minutes)" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0" />
           </DockPanel>
           <DockPanel Style="{StaticResource SettingsRow}">
             <ToggleButton x:Name="CycleFavoritesLockScreenCheck" DockPanel.Dock="Right" Style="{StaticResource FavoritesSwitchStyle}" Checked="CycleFavoritesLockScreen_Changed" Unchecked="CycleFavoritesLockScreen_Changed" />
             <TextBlock Text="Also rotate the lock screen" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,12,0" />
           </DockPanel>
-          <TextBlock Style="{StaticResource SettingsHint}" Text="Used when &quot;Favorites only&quot; is on. NASA's daily image still downloads into the library." />
+          <TextBlock Style="{StaticResource SettingsHint}" Text="Used when &quot;Favorites only&quot; is on. Desktop changes also respect the minimum wallpaper duration. NASA's daily image still downloads into the library." />
 
           <Separator Margin="0,22,0,18" Background="{DynamicResource RaisedBrush}" />
           <TextBlock Style="{StaticResource SettingsHeader}" Text="STARTUP" Margin="0,0,0,12" />
@@ -480,7 +488,7 @@
 
           <Separator Margin="0,10,0,18" Background="{DynamicResource RaisedBrush}" />
           <TextBlock Style="{StaticResource SettingsHeader}" Text="IMAGE SOURCES" Margin="0,0,0,10" />
-          <TextBlock Style="{StaticResource SettingsHint}" Text="Sources are tried from top to bottom. Use the arrows to change priority and the switch to skip a source. Hover a row for details." Margin="0,0,0,10" />
+          <TextBlock Style="{StaticResource SettingsHint}" Text="Enabled sources download in parallel; the first successful image is used. Switch off sources you do not want to use. Hover a row for details." Margin="0,0,0,10" />
           <StackPanel x:Name="SourceRows" Margin="0,0,0,12" />
           <TextBlock Text="NASA API key" Margin="0,0,0,6" />
           <DockPanel>

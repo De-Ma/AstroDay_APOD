@@ -30,6 +30,8 @@
     <Compile Include="..\Services\ActiveImageSelector.cs" Link="Services\ActiveImageSelector.cs" />
     <Compile Include="..\Services\RecentImageFinder.cs" Link="Services\RecentImageFinder.cs" />
     <Compile Include="..\Services\SettingsService.cs" Link="Services\SettingsService.cs" />
+    <Compile Include="..\Services\ThumbnailCache.cs" Link="Services\ThumbnailCache.cs" />
     <Compile Include="..\Services\UpdateService.cs" Link="Services\UpdateService.cs" />
+    <Compile Include="..\Services\WallpaperService.cs" Link="Services\WallpaperService.cs" />
   </ItemGroup>
 </Project>

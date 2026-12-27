@@ -44,8 +44,13 @@ public sealed class LibraryService : IDisposable
 
     public async Task<ApodItem?> GetByDateAsync(string date)
     {
-        var items = await GetItemsAsync();
-        return items.FirstOrDefault(item => item.Date == date);
+        await _gate.WaitAsync();
+        try
+        {
+            await LoadIndexAsync(refreshFileStates: false);
+            return _items.FirstOrDefault(item => item.Date == date);
+        }
+        finally { _gate.Release(); }
     }
 
     public async Task<ApodItem> SaveDownloadAsync(ApodItem item, Stream image, CancellationToken cancellationToken = default)
@@ -228,11 +233,12 @@ public sealed class LibraryService : IDisposable
     private static string CreatePreservedPath(string path) =>
         path + ".preserved-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fffffff", CultureInfo.InvariantCulture);
 
-    private async Task LoadIndexAsync()
+    private async Task LoadIndexAsync(bool refreshFileStates = true)
     {
         Directory.CreateDirectory(DirectoryPath);
-        foreach (var item in _items)
-            item.RefreshFileState();
+        if (refreshFileStates)
+            foreach (var item in _items)
+                item.RefreshFileState();
 
         var currentStamp = GetIndexStamp();
         if (_hasLoadedIndex && currentStamp == _indexStamp)

@@ -5,6 +5,7 @@ using Xunit;
 
 namespace AstroDay.Tests;
 
+[Collection("Settings service")]
 public sealed class FavoriteSelectorTests
 {
     [Fact]

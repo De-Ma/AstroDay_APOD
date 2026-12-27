@@ -10,6 +10,7 @@ namespace AstroDay.Services;
 public static class SettingsService
 {
     private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+    private static readonly SemaphoreSlim SaveGate = new(1, 1);
     public static string? LastLoadWarning { get; private set; }
     public const string PreferencesRegistryPath = @"Software\AstroDay";
 
@@ -69,13 +70,16 @@ public static class SettingsService
         return new AppSettings();
     }
 
-    public static Task SaveAsync(string path, AppSettings settings, CancellationToken cancellationToken = default)
+    public static async Task SaveAsync(string path, AppSettings settings, CancellationToken cancellationToken = default)
     {
-        if (!settings.ApiKeyUnprotectFailed)
+        await SaveGate.WaitAsync(cancellationToken);
+        try
         {
-            settings.ProtectedApiKey = ApiKeyProtection.Protect(settings.ApiKey);
+            if (!settings.ApiKeyUnprotectFailed)
+                settings.ProtectedApiKey = ApiKeyProtection.Protect(settings.ApiKey);
+            await AtomicJsonFile.WriteAsync(path, SettingsDocument.FromSettings(settings), Options, cancellationToken);
         }
-        return AtomicJsonFile.WriteAsync(path, SettingsDocument.FromSettings(settings), Options, cancellationToken);
+        finally { SaveGate.Release(); }
     }
 
     private static void PreserveInvalidFile(string path)
@@ -95,6 +99,8 @@ public static class SettingsService
         public string? LibraryDirectory { get; set; }
         public bool ApplyWallpaper { get; set; } = true;
         public string? WallpaperPlacement { get; set; }
+        public int MinimumWallpaperHours { get; set; } = 42;
+        public DateTime? LastWallpaperChangedUtc { get; set; }
         public bool ApplyLockScreen { get; set; }
         public bool FavoritesOnly { get; set; }
         public int FavoriteCycleIntervalMinutes { get; set; } = 60;
@@ -115,6 +121,8 @@ public static class SettingsService
             ProtectedApiKey = ProtectedApiKey,
             ApplyWallpaper = ApplyWallpaper,
             WallpaperPlacement = WallpaperPlacement == "Fit" ? "Fit" : "Fill",
+            MinimumWallpaperHours = Math.Clamp(MinimumWallpaperHours, 1, 8760),
+            LastWallpaperChangedUtc = LastWallpaperChangedUtc,
             ApplyLockScreen = ApplyLockScreen,
             FavoritesOnly = FavoritesOnly,
             FavoriteCycleIntervalMinutes = FavoriteCycleIntervalMinutes,
@@ -136,6 +144,8 @@ public static class SettingsService
             LibraryDirectory = settings.LibraryDirectory,
             ApplyWallpaper = settings.ApplyWallpaper,
             WallpaperPlacement = settings.WallpaperPlacement == "Fit" ? "Fit" : "Fill",
+            MinimumWallpaperHours = settings.MinimumWallpaperHours,
+            LastWallpaperChangedUtc = settings.LastWallpaperChangedUtc,
             ApplyLockScreen = settings.ApplyLockScreen,
             FavoritesOnly = settings.FavoritesOnly,
             FavoriteCycleIntervalMinutes = settings.FavoriteCycleIntervalMinutes,

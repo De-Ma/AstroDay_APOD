@@ -4,6 +4,7 @@ using Xunit;
 
 namespace AstroDay.Tests;
 
+[Collection("Settings service")]
 public sealed class ApodParsingTests
 {
     private static readonly DateOnly Oct1 = new(2026, 10, 1);

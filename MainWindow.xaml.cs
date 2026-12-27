@@ -5,6 +5,7 @@ using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -30,10 +31,14 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<ApodItem> _galleryItems = [];
     private readonly DispatcherTimer _librarySyncTimer = new() { Interval = TimeSpan.FromMilliseconds(750) };
     private readonly DispatcherTimer _thumbnailScanTimer = new() { Interval = TimeSpan.FromMilliseconds(90) };
-    private readonly ConcurrentDictionary<(string Path, long Ticks), BitmapImage> _thumbnailCache = new();
+    private readonly ThumbnailCache<BitmapImage> _thumbnailCache = new();
     private readonly ConcurrentDictionary<(string Path, long Ticks), byte> _pendingThumbnails = new();
     private readonly ConcurrentDictionary<Image, (string Path, long Ticks)> _displayedThumbnails = new();
     private readonly SemaphoreSlim _thumbnailDecodeGate = new(2, 2);
+    private (string Path, long Ticks)? _featuredBitmapKey;
+    private volatile bool _windowVisible;
+    private string? _hiddenGallerySelection;
+    private bool _imageLoading;
 
     public MainWindow(LibraryService library, ApodService apod, AppSettings settings)
     {
@@ -55,6 +60,7 @@ public partial class MainWindow : Window
             ? selectedDate.Date
             : ApodToday;
         FavoriteCycleMinutesTextBox.Text = settings.FavoriteCycleIntervalMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        MinimumWallpaperHoursTextBox.Text = settings.MinimumWallpaperHours.ToString(System.Globalization.CultureInfo.InvariantCulture);
         UpdateAccentSwatches();
         LibraryPathText.Text = settings.LibraryDirectory;
         ApiKeyText.Text = settings.ApiKey;
@@ -68,16 +74,19 @@ public partial class MainWindow : Window
         StartupCheck.IsChecked = settings.RunAtStartup;
         CloseToTrayCheck.IsChecked = settings.CloseToTray;
         var assembly = Assembly.GetExecutingAssembly();
-        var version = assembly.GetName().Version;
         var releaseDate = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
             .FirstOrDefault(attribute => attribute.Key == "ReleaseDate")?.Value ?? "Unknown";
-        var versionText = $"{version?.Major}.{version?.Minor}.{version?.Build}";
+        var versionText = UpdateService.GetDisplayVersion();
         VersionText.Text = $"v{versionText}";
-        AboutText.Text = $"Version {versionText}  ·  Released {releaseDate}\nNASA Astronomy Picture of the Day for Windows.";
+        AboutText.Text = UpdateService.IsCurrentPrerelease()
+            ? $"Version {versionText}  ·  Development prerelease\nNASA Astronomy Picture of the Day for Windows."
+            : $"Version {versionText}  ·  Released {releaseDate}\nNASA Astronomy Picture of the Day for Windows.";
         UpdateLastCheckedText();
         _loadingSettings = false;
         Closing += MainWindow_Closing;
         Loaded += async (_, _) => await RefreshAsync();
+        IsVisibleChanged += MainWindow_IsVisibleChanged;
+        StateChanged += MainWindow_StateChanged;
     }
 
     // NASA publishes by US Eastern time, which can be a day behind the local date.
@@ -102,8 +111,11 @@ public partial class MainWindow : Window
 
     public bool AllowClose { get; set; }
 
-    public void SetImageLoading(bool isLoading) =>
-        LoadingOverlay.Visibility = isLoading ? Visibility.Visible : Visibility.Collapsed;
+    public void SetImageLoading(bool isLoading)
+    {
+        _imageLoading = isLoading;
+        LoadingOverlay.Visibility = isLoading && _windowVisible ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     public void SetBackgroundStatus(string message) => StatusText.Text = message;
 
@@ -122,8 +134,8 @@ public partial class MainWindow : Window
             return;
         }
         UpdateText.Text = result.IsUpdateAvailable
-            ? $"{result.ReleaseName} is available. Installed: {result.CurrentVersion}."
-            : $"AstroDay {result.CurrentVersion} is up to date.";
+            ? $"{result.ReleaseName} is available. Installed: {UpdateService.GetDisplayVersion()}."
+            : $"AstroDay {UpdateService.GetDisplayVersion()} is up to date.";
         ViewReleaseButton.Visibility = Visibility.Visible;
         DownloadUpdateButton.Visibility = result.IsUpdateAvailable && result.InstallerUrl is not null
             ? Visibility.Visible
@@ -132,21 +144,26 @@ public partial class MainWindow : Window
 
     public async Task RefreshAsync()
     {
+        if (!_windowVisible) return;
         var version = ++_refreshVersion;
         UpdateLastCheckedText();
         var items = await _library.GetItemsAsync();
         if (version != _refreshVersion) return;
-        var selectedGalleryDate = (GalleryList.SelectedItem as ApodItem)?.Date;
-        var visibleItems = _showFavorites ? items.Where(item => item.IsFavorite).ToArray() : items.ToArray();
-        ReconcileGalleryItems(visibleItems);
-        UpdateLibraryCountText();
-        ScheduleThumbnailScan();
-        AllImagesButton.Background = _showFavorites ? (System.Windows.Media.Brush)FindResource("RaisedBrush") : (System.Windows.Media.Brush)FindResource("AccentBrush");
-        AllImagesButton.Foreground = _showFavorites ? (System.Windows.Media.Brush)FindResource("TextBrush") : (System.Windows.Media.Brush)FindResource("CanvasBrush");
-        FavoritesFilterButton.Background = _showFavorites ? (System.Windows.Media.Brush)FindResource("AccentBrush") : (System.Windows.Media.Brush)FindResource("RaisedBrush");
-        FavoritesFilterButton.Foreground = _showFavorites ? (System.Windows.Media.Brush)FindResource("CanvasBrush") : (System.Windows.Media.Brush)FindResource("TextBrush");
-        if (selectedGalleryDate is not null)
-            GalleryList.SelectedItem = visibleItems.FirstOrDefault(item => item.Date == selectedGalleryDate);
+        if (MainTabs.SelectedIndex == 1)
+        {
+            var selectedGalleryDate = (GalleryList.SelectedItem as ApodItem)?.Date ?? _hiddenGallerySelection;
+            var visibleItems = _showFavorites ? items.Where(item => item.IsFavorite).ToArray() : items.ToArray();
+            ReconcileGalleryItems(visibleItems);
+            UpdateLibraryCountText();
+            ScheduleThumbnailScan();
+            AllImagesButton.Background = _showFavorites ? (System.Windows.Media.Brush)FindResource("RaisedBrush") : (System.Windows.Media.Brush)FindResource("AccentBrush");
+            AllImagesButton.Foreground = _showFavorites ? (System.Windows.Media.Brush)FindResource("TextBrush") : (System.Windows.Media.Brush)FindResource("CanvasBrush");
+            FavoritesFilterButton.Background = _showFavorites ? (System.Windows.Media.Brush)FindResource("AccentBrush") : (System.Windows.Media.Brush)FindResource("RaisedBrush");
+            FavoritesFilterButton.Foreground = _showFavorites ? (System.Windows.Media.Brush)FindResource("CanvasBrush") : (System.Windows.Media.Brush)FindResource("TextBrush");
+            if (selectedGalleryDate is not null)
+                GalleryList.SelectedItem = visibleItems.FirstOrDefault(item => item.Date == selectedGalleryDate);
+            _hiddenGallerySelection = null;
+        }
 
         var selectedDate = ApodDatePicker.SelectedDate ?? ApodToday;
         var selectedDateText = selectedDate.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
@@ -201,6 +218,16 @@ public partial class MainWindow : Window
         FeaturedImage.Visibility = Visibility.Visible;
         EmptyImageText.Visibility = Visibility.Collapsed;
         var featuredPath = _featuredItem.FilePath;
+        var bitmapKey = (featuredPath, File.GetLastWriteTimeUtc(featuredPath).Ticks);
+        if (_featuredBitmapKey == bitmapKey && FeaturedImage.Source is not null)
+        {
+            FeaturedTitle.Text = _featuredItem.Title;
+            FeaturedExplanation.Text = _featuredItem.Explanation;
+            ImageDate.Text = $"NASA ASTRONOMY PICTURE OF THE DAY     /     {_featuredItem.Date}";
+            FavoriteButton.Content = _featuredItem.IsFavorite ? "★  Saved to favorites" : "☆  Save to favorites";
+            FooterText.Text = $"Library · {items.Count} image{(items.Count == 1 ? "" : "s")} · {Path.GetFileName(_library.DirectoryPath)}";
+            return;
+        }
         BitmapImage? bitmap;
         try
         {
@@ -210,6 +237,7 @@ public partial class MainWindow : Window
                 image.BeginInit();
                 image.CacheOption = BitmapCacheOption.OnLoad;
                 image.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+                image.DecodePixelWidth = 1600;
                 image.UriSource = new Uri(featuredPath, UriKind.Absolute);
                 image.EndInit();
                 image.Freeze();
@@ -232,8 +260,9 @@ public partial class MainWindow : Window
             EmptyImageText.Text = "This image is temporarily unavailable while synchronization is in progress.";
             return;
         }
-        if (version != _refreshVersion || _featuredItem?.FilePath != featuredPath) return;
+        if (!_windowVisible || version != _refreshVersion || _featuredItem?.FilePath != featuredPath) return;
         FeaturedImage.Source = bitmap;
+        _featuredBitmapKey = bitmapKey;
         FeaturedTitle.Text = _featuredItem.Title;
         FeaturedExplanation.Text = _featuredItem.Explanation;
         ImageDate.Text = $"NASA ASTRONOMY PICTURE OF THE DAY     /     {_featuredItem.Date}";
@@ -349,16 +378,27 @@ public partial class MainWindow : Window
 
     private void MainTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (ReferenceEquals(e.OriginalSource, MainTabs) && MainTabs.SelectedIndex == 1)
-            ScheduleThumbnailScan();
+        if (!ReferenceEquals(e.OriginalSource, MainTabs) || _loadingSettings) return;
+        if (MainTabs.SelectedIndex == 1)
+            _ = RefreshAsync();
+        else
+        {
+            foreach (var image in _displayedThumbnails.Keys)
+                image.Source = null;
+            _displayedThumbnails.Clear();
+        }
     }
 
-    private void Library_FilesChangedExternally(object? sender, EventArgs e) =>
+    private void Library_FilesChangedExternally(object? sender, EventArgs e)
+    {
+        if (!_windowVisible) return;
         Dispatcher.BeginInvoke(() =>
         {
+            if (!IsVisible) return;
             _librarySyncTimer.Stop();
             _librarySyncTimer.Start();
         });
+    }
 
     private async void LibrarySyncTimer_Tick(object? sender, EventArgs e)
     {
@@ -482,9 +522,9 @@ public partial class MainWindow : Window
         if (item is not { HasImage: true }) return;
         try
         {
-            WallpaperService.SetDesktopWallpaper(item.FilePath, _settings.WallpaperPlacement);
-            _settings.CurrentWallpaperPath = item.FilePath;
+            WallpaperService.SetManual(item.FilePath, _settings);
             await SaveSettingsAsync();
+            (Application.Current as App)?.UpdateFavoriteRotation();
             StatusText.Text = $"Desktop set · {item.Date}";
         }
         catch (Exception exception)
@@ -554,12 +594,33 @@ public partial class MainWindow : Window
             StatusText.Text = $"Selected · {item.Date} · {item.Title}";
     }
 
-    private void GalleryThumbnail_Loaded(object sender, RoutedEventArgs e) => ScheduleThumbnailScan();
+    private void GalleryThumbnail_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is Image image) RestoreCachedThumbnail(image);
+        ScheduleThumbnailScan();
+    }
+
+    private void GalleryThumbnail_Unloaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Image image) return;
+        image.Source = null;
+        _displayedThumbnails.TryRemove(image, out _);
+    }
+
+    private void GalleryThumbnail_TargetUpdated(object sender, DataTransferEventArgs e)
+    {
+        if (sender is not Image image) return;
+        image.Source = null;
+        _displayedThumbnails.TryRemove(image, out _);
+        RestoreCachedThumbnail(image);
+        ScheduleThumbnailScan();
+    }
 
     private void GalleryList_ScrollChanged(object sender, ScrollChangedEventArgs e) => ScheduleThumbnailScan();
 
     private void ScheduleThumbnailScan()
     {
+        if (!_windowVisible || MainTabs.SelectedIndex != 1) return;
         _thumbnailScanTimer.Stop();
         _thumbnailScanTimer.Start();
     }
@@ -569,14 +630,29 @@ public partial class MainWindow : Window
         _thumbnailScanTimer.Stop();
         if (MainTabs.SelectedIndex != 1) return;
 
-        foreach (var item in _galleryItems)
+        var panel = FindGalleryPanel(GalleryList);
+        if (panel is null) return;
+        foreach (var child in panel.Children)
         {
-            var row = GalleryList.ItemContainerGenerator.ContainerFromItem(item) as ListBoxItem;
+            var row = child as ListBoxItem;
             var image = FindDescendantImage(row);
             if (image is null) continue;
             if (IsNearGalleryViewport(row))
                 _ = LoadThumbnailAsync(image);
+            else if (_displayedThumbnails.TryRemove(image, out _))
+                image.Source = null;
         }
+    }
+
+    private static WpfToolkit.Controls.VirtualizingWrapPanel? FindGalleryPanel(DependencyObject root)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index);
+            if (child is WpfToolkit.Controls.VirtualizingWrapPanel panel) return panel;
+            if (FindGalleryPanel(child) is { } descendant) return descendant;
+        }
+        return null;
     }
 
     private bool IsNearGalleryViewport(FrameworkElement? element)
@@ -599,30 +675,48 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private async Task LoadThumbnailAsync(Image image)
+    private static (string Path, long Ticks)? GetThumbnailKey(Image image)
     {
-        if (image.Tag is not string path || !File.Exists(path)) return;
-        long writeTicks;
-        try { writeTicks = File.GetLastWriteTimeUtc(path).Ticks; }
-        catch (IOException) { return; }
-        catch (UnauthorizedAccessException) { return; }
+        if (image.Tag is not string path || !File.Exists(path)) return null;
+        try { return (path, File.GetLastWriteTimeUtc(path).Ticks); }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
 
-        var key = (path, writeTicks);
-        if (_displayedThumbnails.TryGetValue(image, out var displayed) && displayed == key)
-            return;
-        if (_thumbnailCache.TryGetValue(key, out var cached))
+    private bool RestoreCachedThumbnail(Image image)
+    {
+        if (!_windowVisible) return false;
+        if (GetThumbnailKey(image) is not { } key) return false;
+        if (_displayedThumbnails.TryGetValue(image, out var displayed) && displayed == key) return true;
+        if (_thumbnailCache.TryGet(key.Path, key.Ticks, out var cached))
         {
             image.Source = cached;
             _displayedThumbnails[image] = key;
-            return;
+            return true;
         }
+        return false;
+    }
+
+    private async Task LoadThumbnailAsync(Image image)
+    {
+        if (RestoreCachedThumbnail(image) || GetThumbnailKey(image) is not { } key) return;
+        var (path, writeTicks) = key;
         if (!_pendingThumbnails.TryAdd(key, 0)) return;
 
+        var generation = _thumbnailCache.Generation;
+        var rescanAfterDecode = false;
         try
         {
             await _thumbnailDecodeGate.WaitAsync();
             try
             {
+                if (!_windowVisible || generation != _thumbnailCache.Generation || MainTabs.SelectedIndex != 1 ||
+                    !string.Equals(image.Tag as string, path, StringComparison.OrdinalIgnoreCase) || !image.IsLoaded ||
+                    !IsNearGalleryViewport(FindAncestorListBoxItem(image)))
+                {
+                    rescanAfterDecode = true;
+                    return;
+                }
                 var bitmap = await Task.Run(() =>
                 {
                     var decoded = new BitmapImage();
@@ -635,28 +729,32 @@ public partial class MainWindow : Window
                     decoded.Freeze();
                     return decoded;
                 });
-                _thumbnailCache[key] = bitmap;
-                if (string.Equals(image.Tag as string, path, StringComparison.OrdinalIgnoreCase))
+                var stored = _windowVisible && _thumbnailCache.Store(path, writeTicks, bitmap, generation);
+                if (stored && MainTabs.SelectedIndex == 1 &&
+                    string.Equals(image.Tag as string, path, StringComparison.OrdinalIgnoreCase) &&
+                    IsNearGalleryViewport(FindAncestorListBoxItem(image)))
                 {
                     image.Source = bitmap;
                     _displayedThumbnails[image] = key;
                 }
-
-                var stale = _thumbnailCache.Keys.Where(existing => existing.Path == path && existing.Ticks != writeTicks).ToArray();
-                foreach (var oldKey in stale)
-                    _thumbnailCache.TryRemove(oldKey, out _);
-                while (_thumbnailCache.Count > 160)
-                {
-                    var oldest = _thumbnailCache.Keys.FirstOrDefault();
-                    if (oldest.Path is null) break;
-                    _thumbnailCache.TryRemove(oldest, out _);
-                }
+                rescanAfterDecode = true;
             }
             finally { _thumbnailDecodeGate.Release(); }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        finally { _pendingThumbnails.TryRemove(key, out _); }
+        finally
+        {
+            _pendingThumbnails.TryRemove(key, out _);
+            if (rescanAfterDecode) ScheduleThumbnailScan();
+        }
+    }
+
+    private static ListBoxItem? FindAncestorListBoxItem(DependencyObject child)
+    {
+        for (var parent = VisualTreeHelper.GetParent(child); parent is not null; parent = VisualTreeHelper.GetParent(parent))
+            if (parent is ListBoxItem item) return item;
+        return null;
     }
 
     private async void ShowAll_Click(object sender, RoutedEventArgs e)
@@ -677,9 +775,9 @@ public partial class MainWindow : Window
         if (item is null) return;
         try
         {
-            WallpaperService.SetDesktopWallpaper(item.FilePath, _settings.WallpaperPlacement);
-            _settings.CurrentWallpaperPath = item.FilePath;
+            WallpaperService.SetManual(item.FilePath, _settings);
             await SaveSettingsAsync();
+            (Application.Current as App)?.UpdateFavoriteRotation();
             StatusText.Text = $"Desktop set · {item.Date}";
         }
         catch (Exception exception)
@@ -820,9 +918,9 @@ public partial class MainWindow : Window
         if (_loadingSettings) return;
         _settings.FavoritesOnly = FavoritesModeToggle.IsChecked == true;
         await SaveSettingsAsync();
-        (Application.Current as App)?.UpdateFavoriteRotation();
         StatusText.Text = _settings.FavoritesOnly ? "Favorites are now the automatic source" : "NASA's latest image is the automatic source";
-        await ApplyAutomaticSourceAsync();
+        await ApplyAutomaticSourceAsync(immediateFavorite: _settings.FavoritesOnly);
+        (Application.Current as App)?.UpdateFavoriteRotation();
     }
 
     private readonly List<(string Source, bool Enabled)> _sourceRows = [];
@@ -845,41 +943,22 @@ public partial class MainWindow : Window
             var (source, enabled) = _sourceRows[index];
             var rowIndex = index;
             var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            var down = new Button { Content = "\u25BC", Width = 28, MinWidth = 28, Padding = new Thickness(0), IsEnabled = index < _sourceRows.Count - 1, Margin = new Thickness(4, 0, 0, 0) };
-            var up = new Button { Content = "\u25B2", Width = 28, MinWidth = 28, Padding = new Thickness(0), IsEnabled = index > 0 };
-            down.Click += async (_, _) => await MoveSourceAsync(rowIndex, 1);
-            up.Click += async (_, _) => await MoveSourceAsync(rowIndex, -1);
-            DockPanel.SetDock(down, Dock.Right);
-            DockPanel.SetDock(up, Dock.Right);
             var check = new System.Windows.Controls.Primitives.ToggleButton { IsChecked = enabled, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0), Style = (Style)FindResource("FavoritesSwitchStyle") };
             DockPanel.SetDock(check, Dock.Right);
-            var label = new TextBlock { Text = $"{index + 1}. {ApodSources.DisplayName(source)}", VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 8, 0) };
-            var sourceTooltip = ApodSources.Description(source) + Environment.NewLine + Environment.NewLine + "AstroDay tries enabled sources from top to bottom and uses the first valid still image.";
+            var label = new TextBlock { Text = ApodSources.DisplayName(source), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 8, 0) };
+            var sourceTooltip = ApodSources.Description(source) + Environment.NewLine + Environment.NewLine + "Enabled sources are checked in parallel.";
             row.ToolTip = sourceTooltip;
             label.ToolTip = sourceTooltip;
-            check.ToolTip = enabled ? "Disable this source without removing it from the hierarchy" : "Enable this source";
-            up.ToolTip = "Move this source up: try it earlier";
-            down.ToolTip = "Move this source down: try it later";
+            check.ToolTip = enabled ? "Disable this source" : "Enable this source";
             check.Click += async (_, _) =>
             {
                 _sourceRows[rowIndex] = (source, check.IsChecked == true);
                 await SaveSourceRowsAsync();
             };
-            row.Children.Add(down);
-            row.Children.Add(up);
             row.Children.Add(check);
             row.Children.Add(label);
             SourceRows.Children.Add(row);
         }
-    }
-
-    private async Task MoveSourceAsync(int index, int offset)
-    {
-        var target = index + offset;
-        if (target < 0 || target >= _sourceRows.Count) return;
-        (_sourceRows[index], _sourceRows[target]) = (_sourceRows[target], _sourceRows[index]);
-        RenderSourceRows();
-        await SaveSourceRowsAsync();
     }
 
     private async Task SaveSourceRowsAsync()
@@ -888,7 +967,7 @@ public partial class MainWindow : Window
         await SaveSettingsAsync();
         StatusText.Text = _settings.SourceOrder.Count == 0
             ? "All image sources are disabled"
-            : "Source order: " + string.Join(" → ", _settings.SourceOrder.Select(ApodSources.DisplayName));
+            : "Enabled sources: " + string.Join(", ", _settings.SourceOrder.Select(ApodSources.DisplayName));
     }
 
     private async void AccentSwatch_Click(object sender, RoutedEventArgs e)
@@ -923,7 +1002,7 @@ public partial class MainWindow : Window
         StatusText.Text = "NASA API key saved";
     }
 
-    private async Task ApplyAutomaticSourceAsync(ApodItem? preferredItem = null)
+    private async Task ApplyAutomaticSourceAsync(ApodItem? preferredItem = null, bool immediateFavorite = false)
     {
         var items = await _library.GetItemsAsync();
         var item = _settings.FavoritesOnly
@@ -934,23 +1013,32 @@ public partial class MainWindow : Window
             if (_settings.FavoritesOnly) StatusText.Text = "Add a favorite before using favorites as the automatic source";
             return;
         }
-        if (_settings.FavoritesOnly) _settings.LastFavoritePath = item.FilePath;
-
+        var applied = false;
         if (_settings.ApplyWallpaper)
         {
             try
             {
-                WallpaperService.SetDesktopWallpaper(item.FilePath, _settings.WallpaperPlacement);
-                _settings.CurrentWallpaperPath = item.FilePath;
+                if (immediateFavorite)
+                {
+                    WallpaperService.SetManual(item.FilePath, _settings);
+                    applied = true;
+                }
+                else
+                    applied = WallpaperService.SetAutomatic(item.FilePath, _settings);
             }
             catch (Exception exception) { StatusText.Text = $"Desktop update failed: {exception.Message}"; }
         }
         if (_settings.ApplyLockScreen && (!_settings.FavoritesOnly || _settings.CycleFavoritesOnLockScreen))
         {
-            try { await LockScreenService.SetAsync(item.FilePath); }
+            try { await LockScreenService.SetAsync(item.FilePath); applied = true; }
             catch (Exception exception) { StatusText.Text = $"Lock screen update unavailable: {exception.Message}"; }
         }
-        await SaveSettingsAsync();
+        if (applied)
+        {
+            if (_settings.FavoritesOnly) _settings.LastFavoritePath = item.FilePath;
+            await SaveSettingsAsync();
+            (Application.Current as App)?.UpdateFavoriteRotation();
+        }
     }
 
     private async Task<ApodItem?> GetImageToApplyAsync()
@@ -986,6 +1074,14 @@ public partial class MainWindow : Window
 
     private void ReconcileGalleryItems(IReadOnlyList<ApodItem> desiredItems)
     {
+        if (_galleryItems.Count == 0)
+        {
+            foreach (var item in desiredItems) _galleryItems.Add(item);
+            return;
+        }
+        if (_galleryItems.Count == desiredItems.Count &&
+            _galleryItems.Select(item => item.Date).SequenceEqual(desiredItems.Select(item => item.Date)))
+            return;
         var desiredDates = desiredItems.Select(item => item.Date).ToHashSet(StringComparer.Ordinal);
         for (var index = _galleryItems.Count - 1; index >= 0; index--)
             if (!desiredDates.Contains(_galleryItems[index].Date))
@@ -1018,13 +1114,43 @@ public partial class MainWindow : Window
 
     private void Hide_Click(object sender, RoutedEventArgs e) => Close();
 
+    private async void MainWindow_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e) =>
+        await UpdateWindowActivityAsync();
+
+    private async void MainWindow_StateChanged(object? sender, EventArgs e) =>
+        await UpdateWindowActivityAsync();
+
+    private async Task UpdateWindowActivityAsync()
+    {
+        var active = IsVisible && WindowState != WindowState.Minimized;
+        if (!IsVisible) _thumbnailCache.Clear();
+        if (_windowVisible == active) return;
+        _windowVisible = active;
+        LoadingOverlay.Visibility = active && _imageLoading ? Visibility.Visible : Visibility.Collapsed;
+        if (active)
+        {
+            if (IsLoaded) await RefreshAsync();
+            return;
+        }
+        ++_refreshVersion;
+        _librarySyncTimer.Stop();
+        _thumbnailScanTimer.Stop();
+        FeaturedImage.Source = null;
+        _featuredBitmapKey = null;
+        foreach (var image in _displayedThumbnails.Keys)
+            image.Source = null;
+        _displayedThumbnails.Clear();
+        if (_galleryItems.Count > 0)
+            _hiddenGallerySelection = (GalleryList.SelectedItem as ApodItem)?.Date;
+        _galleryItems.Clear();
+    }
+
     private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (AllowClose)
         {
             _librarySyncTimer.Stop();
             _thumbnailScanTimer.Stop();
-            _thumbnailDecodeGate.Dispose();
             _library.FilesChangedExternally -= Library_FilesChangedExternally;
             return;
         }
@@ -1048,10 +1174,26 @@ public partial class MainWindow : Window
             StatusText.Text = "Enter an interval from 1 to 10080 minutes";
             return;
         }
+
         _settings.FavoriteCycleIntervalMinutes = interval;
         await SaveSettingsAsync();
         (Application.Current as App)?.UpdateFavoriteRotation();
         StatusText.Text = $"Favorite rotation · {_settings.FavoriteCycleIntervalMinutes} min";
+    }
+
+    private async void MinimumWallpaperHours_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (!int.TryParse(MinimumWallpaperHoursTextBox.Text, out var hours) || hours is < 1 or > 8760)
+        {
+            MinimumWallpaperHoursTextBox.Text = _settings.MinimumWallpaperHours.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            StatusText.Text = "Enter a minimum from 1 to 8760 hours";
+            return;
+        }
+        _settings.MinimumWallpaperHours = hours;
+        await SaveSettingsAsync();
+        (Application.Current as App)?.UpdateFavoriteRotation();
+        StatusText.Text = $"Minimum wallpaper duration · {hours} h";
     }
 
     private async void CycleFavoritesLockScreen_Changed(object sender, RoutedEventArgs e)

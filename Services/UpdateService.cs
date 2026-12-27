@@ -13,9 +13,18 @@ public sealed record UpdateCheckResult(
     Version LatestVersion,
     string ReleaseUrl,
     string ReleaseName,
-    string? InstallerUrl)
+    string? InstallerUrl,
+    bool CurrentIsPrerelease = false)
 {
-    public bool IsUpdateAvailable => LatestVersion > CurrentVersion;
+    public bool IsUpdateAvailable
+    {
+        get
+        {
+            var current = new Version(CurrentVersion.Major, CurrentVersion.Minor, Math.Max(CurrentVersion.Build, 0), Math.Max(CurrentVersion.Revision, 0));
+            var latest = new Version(LatestVersion.Major, LatestVersion.Minor, Math.Max(LatestVersion.Build, 0), Math.Max(LatestVersion.Revision, 0));
+            return latest > current || (CurrentIsPrerelease && latest == current);
+        }
+    }
     public static string RepositoryUrl => "https://github.com/De-Ma/AstroDay_APOD";
 }
 
@@ -33,7 +42,7 @@ public sealed class UpdateService
             _client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
     }
 
-    public async Task<UpdateCheckResult?> CheckAsync(Version currentVersion, CancellationToken cancellationToken = default)
+    public async Task<UpdateCheckResult?> CheckAsync(Version currentVersion, CancellationToken cancellationToken = default, bool currentIsPrerelease = false)
     {
         using var response = await _client.GetAsync(LatestReleaseUri, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -49,11 +58,19 @@ public sealed class UpdateService
             asset.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))?.BrowserDownloadUrl;
         return new UpdateCheckResult(currentVersion, latestVersion, release.HtmlUrl,
             string.IsNullOrWhiteSpace(release.Name) ? release.TagName : release.Name,
-            installerUrl);
+            installerUrl, currentIsPrerelease);
     }
 
     public static Version GetCurrentVersion() =>
         Assembly.GetExecutingAssembly().GetName().Version ?? new Version(0, 0, 0);
+
+    public static string GetDisplayVersion()
+    {
+        var version = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        return (version ?? GetCurrentVersion().ToString()).Split('+')[0];
+    }
+
+    public static bool IsCurrentPrerelease() => GetDisplayVersion().Contains('-');
 
     public static bool TryParseVersion(string? text, out Version version)
     {
